@@ -5,7 +5,7 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/innosalesagent',
+            defaultValue: '/var/www/innotimesheet',
             description: 'Development server Compose directory'
         )
 
@@ -22,21 +22,19 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innosalesagent'
+        APP_GIT_URL = 'https://github.com/innochase/innotimesheet.git'
     }
 
     stages {
-
         stage('Build and Publish') {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/innosalesagent'
+                    customWorkspace '/opt/Platform_Work_Space/innotimesheet'
                 }
             }
 
             stages {
-
                 stage('SCM Checkout') {
                     steps {
                         git branch: 'main',
@@ -53,9 +51,6 @@ pipeline {
                             echo "===== COMPOSE VALIDATION ====="
                             docker compose config --quiet
 
-                            echo "===== COMPOSE SERVICES ====="
-                            docker compose config --services
-
                             echo "===== COMPOSE IMAGES ====="
                             docker compose config --images
                         '''
@@ -67,32 +62,19 @@ pipeline {
                         sh '''
                             set -eu
 
-                            export ECR_REGISTRY="$ECR_REGISTRY"
-                            export ECR_REPO="$ECR_REPO"
-                            export IMAGE_VERSION="$IMAGE_VERSION"
+                            echo "===== BUILDING INNOTIMESHEET ====="
 
-                            echo "===== BUILDING API ====="
-                            docker compose build api
+                            docker compose build api worker web
 
-                            echo "===== BUILDING WORKER ====="
-                            docker compose build worker
+                            echo "===== VERIFYING BUILT ECR IMAGES ====="
 
-                            echo "===== BUILDING WEB ====="
-                            docker compose build web
+                            for IMAGE in api worker web
+                            do
+                                docker image inspect \
+                                  "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
+                            done
 
-                            echo "===== VERIFYING API IMAGE ====="
-                            docker image inspect \
-                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-api-$IMAGE_VERSION"
-
-                            echo "===== VERIFYING WORKER IMAGE ====="
-                            docker image inspect \
-                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-worker-$IMAGE_VERSION"
-
-                            echo "===== VERIFYING WEB IMAGE ====="
-                            docker image inspect \
-                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-web-$IMAGE_VERSION"
-
-                            echo "===== ALL BUILDS COMPLETED ====="
+                            echo "===== BUILD COMPLETE ====="
                         '''
                     }
                 }
@@ -104,12 +86,9 @@ pipeline {
                                 sh '''
                                     set -eu
 
-                                    for IMAGE in \
-                                      innosalesagent-api \
-                                      innosalesagent-worker \
-                                      innosalesagent-web
+                                    for IMAGE in api worker web
                                     do
-                                        echo "===== SCANNING $IMAGE ====="
+                                        echo "===== SCANNING INNOTIMESHEET $IMAGE ====="
 
                                         docker run --rm \
                                           -v /var/run/docker.sock:/var/run/docker.sock \
@@ -119,7 +98,7 @@ pipeline {
                                           --exit-code 1 \
                                           --no-progress \
                                           --format table \
-                                          "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                          "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
                                     done
                                 '''
                             } catch (Exception e) {
@@ -147,18 +126,15 @@ pipeline {
                               --username AWS \
                               --password-stdin "$ECR_REGISTRY"
 
-                            for IMAGE in \
-                              innosalesagent-api \
-                              innosalesagent-worker \
-                              innosalesagent-web
+                            for IMAGE in api worker web
                             do
-                                echo "===== PUSHING $IMAGE ====="
+                                echo "===== PUSHING INNOTIMESHEET $IMAGE ====="
 
                                 docker push \
-                                  "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                  "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
                             done
 
-                            echo "===== ALL IMAGES PUSHED ====="
+                            echo "===== ECR PUSH COMPLETE ====="
                         '''
                     }
                 }
@@ -199,30 +175,22 @@ pipeline {
                     export ECR_REPO="$ECR_REPO"
                     export IMAGE_VERSION="$IMAGE_VERSION"
 
-                    echo "===== DEPLOYING INNOSALESAGENT ====="
-                    echo "IMAGE VERSION: $IMAGE_VERSION"
-
-                    echo "===== COMPOSE VALIDATION ====="
+                    echo "===== VALIDATING COMPOSE ====="
 
                     docker compose config --quiet
-
-                    echo "===== VERIFYING IMAGE REFERENCES ====="
-
                     docker compose config --images
 
-                    echo "===== PULLING IMAGES ====="
+                    echo "===== PULLING INNOTIMESHEET IMAGES ====="
 
                     docker compose pull
 
-                    echo "===== STARTING SERVICES ====="
+                    echo "===== STARTING INNOTIMESHEET SERVICES ====="
 
                     docker compose up -d --remove-orphans
 
                     echo "===== DEPLOYMENT STATUS ====="
 
                     docker compose ps
-
-                    echo "===== DEPLOYMENT COMPLETED ====="
                 '''
             }
         }
@@ -230,11 +198,11 @@ pipeline {
 
     post {
         success {
-            echo "InnoSalesAgent pipeline successful: ${IMAGE_VERSION}"
+            echo "InnoTimesheet pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "InnoSalesAgent pipeline failed. Check the failed stage."
+            echo "InnoTimesheet pipeline failed. Check the failed stage."
         }
 
         always {
