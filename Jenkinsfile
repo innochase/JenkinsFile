@@ -24,7 +24,7 @@ pipeline {
                 dir("${BUILD_WORKSPACE}") {
                     git branch: 'main',
                         credentialsId: 'github-credentials',
-                        APP_GIT_URL: 'https://github.com/innochase/innocdp.git'
+                        url: 'https://github.com/innochase/innocdp.git'
 
                     sh '''
                         set -eu
