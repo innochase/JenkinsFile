@@ -1,11 +1,10 @@
-
 pipeline {
     agent none
 
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/Innohire_Job',
+            defaultValue: '/var/www/ems',
             description: 'Development server Compose directory'
         )
 
@@ -22,51 +21,78 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innohire_jobs.git'
+        APP_GIT_URL = 'https://github.com/innochase/ems.git'
     }
 
     stages {
+
+        // ==========================================
+        // BUILD AND PUBLISH
+        // ==========================================
+
         stage('Build and Publish') {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/Innohire_Job'
+                    customWorkspace '/opt/Platform_Work_Space/ems'
                 }
             }
 
             stages {
+
+                // ----------------------------------
+                // SCM CHECKOUT
+                // ----------------------------------
+
                 stage('SCM Checkout') {
                     steps {
-                        deleteDir()
-
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${APP_GIT_URL}"
 
                         sh '''
                             set -eu
-                            echo "===== SCM CHECKOUT ====="
+
+                            echo "===== EMS SCM CHECKOUT ====="
+
                             git branch --show-current
                             git log -1 --oneline
+
+                            echo "===== ENV FILE CHECK ====="
+
+                            test -f .env || {
+                                echo "ERROR: EMS .env missing"
+                                exit 1
+                            }
+
+                            echo "EMS .env exists"
                         '''
                     }
                 }
+
+                // ----------------------------------
+                // DOCKER BUILD
+                // ----------------------------------
 
                 stage('Docker Build') {
                     steps {
                         sh '''
                             set -eu
 
-                            docker compose build
+                            echo "===== BUILDING EMS IMAGES ====="
 
-                            docker tag innohire-jobboard-backend:latest \
-                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-backend-$IMAGE_VERSION"
+                            docker compose --env-file .env build
 
-                            docker tag innohire-jobboard-web:latest \
-                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-web-$IMAGE_VERSION"
+                            echo "===== BUILT IMAGE LIST ====="
+
+                            docker compose --env-file .env config --images
                         '''
                     }
                 }
+
+                // ----------------------------------
+                // TRIVY SECURITY SCAN
+                // ----------------------------------
 
                 stage('Trivy Security Scan (Optional)') {
                     steps {
@@ -76,18 +102,23 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                      innohire-jobboard-backend \
-                                      innohire-jobboard-web
+                                        ems-api \
+                                        ems-workers \
+                                        ems-web
                                     do
+                                        FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+
+                                        echo "===== SCANNING $FULL_IMAGE ====="
+
                                         docker run --rm \
-                                          -v /var/run/docker.sock:/var/run/docker.sock \
-                                          -v trivy-cache:/root/.cache/ \
-                                          "$TRIVY_IMAGE" image \
-                                          --severity HIGH,CRITICAL \
-                                          --exit-code 1 \
-                                          --no-progress \
-                                          --format table \
-                                          "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                            -v /var/run/docker.sock:/var/run/docker.sock \
+                                            -v trivy-cache:/root/.cache/ \
+                                            "$TRIVY_IMAGE" image \
+                                            --severity HIGH,CRITICAL \
+                                            --exit-code 1 \
+                                            --no-progress \
+                                            --format table \
+                                            "$FULL_IMAGE"
                                     done
                                 '''
                             } catch (Exception e) {
@@ -99,29 +130,51 @@ pipeline {
                     }
                 }
 
+                // ----------------------------------
+                // PUSH TO ECR
+                // ----------------------------------
+
                 stage('Push Images to ECR') {
                     steps {
                         sh '''
                             set -eu
 
+                            echo "===== AWS IDENTITY ====="
+
                             aws sts get-caller-identity
 
+                            echo "===== ECR LOGIN ====="
+
                             aws ecr get-login-password \
-                              --region "$AWS_DEFAULT_REGION" |
-                              docker login \
-                              --username AWS \
-                              --password-stdin "$ECR_REGISTRY"
+                                --region "$AWS_DEFAULT_REGION" |
+                                docker login \
+                                    --username AWS \
+                                    --password-stdin "$ECR_REGISTRY"
 
-                            docker push \
-                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-backend-$IMAGE_VERSION"
+                            echo "===== PUSHING EMS IMAGES ====="
 
-                            docker push \
-                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-web-$IMAGE_VERSION"
+                            for IMAGE in \
+                                ems-api \
+                                ems-workers \
+                                ems-web
+                            do
+                                FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+
+                                echo "Pushing $FULL_IMAGE"
+
+                                docker push "$FULL_IMAGE"
+                            done
+
+                            echo "===== ALL EMS IMAGES PUSHED ====="
                         '''
                     }
                 }
             }
         }
+
+        // ==========================================
+        // DEPLOY TO DEVELOPMENT
+        // ==========================================
 
         stage('Deploy to Development') {
             when {
@@ -138,42 +191,57 @@ pipeline {
                 sh '''
                     set -eu
 
+                    echo "===== DEV SERVER AWS IDENTITY ====="
+
                     aws sts get-caller-identity
 
+                    echo "===== ECR LOGIN ====="
+
                     aws ecr get-login-password \
-                      --region "$AWS_DEFAULT_REGION" |
-                      docker login \
-                      --username AWS \
-                      --password-stdin "$ECR_REGISTRY"
+                        --region "$AWS_DEFAULT_REGION" |
+                        docker login \
+                            --username AWS \
+                            --password-stdin "$ECR_REGISTRY"
+
+                    echo "===== DEPLOYING EMS ====="
 
                     cd "$DEV_WORKSPACE"
 
-                    export ECR_REGISTRY="$ECR_REGISTRY"
-                    export ECR_REPO="$ECR_REPO"
-                    export IMAGE_VERSION="$IMAGE_VERSION"
+                    export ECR_REGISTRY
+                    export ECR_REPO
+                    export IMAGE_VERSION
 
                     echo "Deploying version: $IMAGE_VERSION"
 
                     docker compose config --images
+
                     docker compose pull
+
                     docker compose up -d --remove-orphans
+
+                    echo "===== EMS CONTAINER STATUS ====="
+
                     docker compose ps
                 '''
             }
         }
     }
 
+    // ==========================================
+    // PIPELINE RESULT
+    // ==========================================
+
     post {
         success {
-            echo "Innohire Job pipeline successful: ${IMAGE_VERSION}"
+            echo "EMS pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "Innohire Job pipeline failed. Check the failed stage."
+            echo "EMS pipeline failed. Check the failed stage."
         }
 
         always {
-            echo "Pipeline execution completed."
+            echo "EMS pipeline execution completed."
         }
     }
 }
