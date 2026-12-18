@@ -5,7 +5,7 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/innohire',
+            defaultValue: '/var/www/innosalesagent',
             description: 'Development server Compose directory'
         )
 
@@ -22,31 +22,42 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innohire.git'
+        APP_GIT_URL = 'https://github.com/innochase/innosalesagent'
     }
 
     stages {
+
         stage('Build and Publish') {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/innohire'
+                    customWorkspace '/opt/Platform_Work_Space/innosalesagent'
                 }
             }
 
             stages {
+
                 stage('SCM Checkout') {
                     steps {
-                        // Preserve existing .env files.
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${APP_GIT_URL}"
 
                         sh '''
                             set -eu
+
                             echo "===== SCM CHECKOUT ====="
                             git branch --show-current
                             git log -1 --oneline
+
+                            echo "===== COMPOSE VALIDATION ====="
+                            docker compose config --quiet
+
+                            echo "===== COMPOSE SERVICES ====="
+                            docker compose config --services
+
+                            echo "===== COMPOSE IMAGES ====="
+                            docker compose config --images
                         '''
                     }
                 }
@@ -56,12 +67,32 @@ pipeline {
                         sh '''
                             set -eu
 
-                            echo "===== BUILDING INNOHIRE IMAGES ====="
+                            export ECR_REGISTRY="$ECR_REGISTRY"
+                            export ECR_REPO="$ECR_REPO"
+                            export IMAGE_VERSION="$IMAGE_VERSION"
 
-                            docker compose build
+                            echo "===== BUILDING API ====="
+                            docker compose build api
 
-                            echo "===== BUILT IMAGE REFERENCES ====="
-                            docker compose config --images
+                            echo "===== BUILDING WORKER ====="
+                            docker compose build worker
+
+                            echo "===== BUILDING WEB ====="
+                            docker compose build web
+
+                            echo "===== VERIFYING API IMAGE ====="
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-api-$IMAGE_VERSION"
+
+                            echo "===== VERIFYING WORKER IMAGE ====="
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-worker-$IMAGE_VERSION"
+
+                            echo "===== VERIFYING WEB IMAGE ====="
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:innosalesagent-web-$IMAGE_VERSION"
+
+                            echo "===== ALL BUILDS COMPLETED ====="
                         '''
                     }
                 }
@@ -74,9 +105,12 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                      innohire-backend \
-                                      innohire-frontend
+                                      innosalesagent-api \
+                                      innosalesagent-worker \
+                                      innosalesagent-web
                                     do
+                                        echo "===== SCANNING $IMAGE ====="
+
                                         docker run --rm \
                                           -v /var/run/docker.sock:/var/run/docker.sock \
                                           -v trivy-cache:/root/.cache/ \
@@ -102,7 +136,10 @@ pipeline {
                         sh '''
                             set -eu
 
+                            echo "===== AWS IDENTITY ====="
                             aws sts get-caller-identity
+
+                            echo "===== ECR LOGIN ====="
 
                             aws ecr get-login-password \
                               --region "$AWS_DEFAULT_REGION" |
@@ -111,12 +148,17 @@ pipeline {
                               --password-stdin "$ECR_REGISTRY"
 
                             for IMAGE in \
-                              innohire-backend \
-                              innohire-frontend
+                              innosalesagent-api \
+                              innosalesagent-worker \
+                              innosalesagent-web
                             do
+                                echo "===== PUSHING $IMAGE ====="
+
                                 docker push \
                                   "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
                             done
+
+                            echo "===== ALL IMAGES PUSHED ====="
                         '''
                     }
                 }
@@ -138,7 +180,10 @@ pipeline {
                 sh '''
                     set -eu
 
+                    echo "===== AWS IDENTITY ====="
                     aws sts get-caller-identity
+
+                    echo "===== ECR LOGIN ====="
 
                     aws ecr get-login-password \
                       --region "$AWS_DEFAULT_REGION" |
@@ -148,16 +193,36 @@ pipeline {
 
                     cd "$DEV_WORKSPACE"
 
+                    
+
                     export ECR_REGISTRY="$ECR_REGISTRY"
                     export ECR_REPO="$ECR_REPO"
                     export IMAGE_VERSION="$IMAGE_VERSION"
 
-                    echo "Deploying Innohire version: $IMAGE_VERSION"
+                    echo "===== DEPLOYING INNOSALESAGENT ====="
+                    echo "IMAGE VERSION: $IMAGE_VERSION"
+
+                    echo "===== COMPOSE VALIDATION ====="
+
+                    docker compose config --quiet
+
+                    echo "===== VERIFYING IMAGE REFERENCES ====="
 
                     docker compose config --images
+
+                    echo "===== PULLING IMAGES ====="
+
                     docker compose pull
+
+                    echo "===== STARTING SERVICES ====="
+
                     docker compose up -d --remove-orphans
+
+                    echo "===== DEPLOYMENT STATUS ====="
+
                     docker compose ps
+
+                    echo "===== DEPLOYMENT COMPLETED ====="
                 '''
             }
         }
@@ -165,11 +230,11 @@ pipeline {
 
     post {
         success {
-            echo "Innohire pipeline successful: ${IMAGE_VERSION}"
+            echo "InnoSalesAgent pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "Innohire pipeline failed. Check the failed stage."
+            echo "InnoSalesAgent pipeline failed. Check the failed stage."
         }
 
         always {
