@@ -22,7 +22,7 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        GIT_URL = 'https://github.com/innochase/aira.git'
+        APP_GIT_URL = 'https://github.com/innochase/aira.git'
     }
 
     stages {
@@ -41,7 +41,7 @@ pipeline {
 
                         git branch: 'main',
                             credentialsId: 'github-credentials',
-                            url: "${GIT_URL}"
+                            url: "${APP_GIT_URL}"
 
                         sh '''
                             set -eu
