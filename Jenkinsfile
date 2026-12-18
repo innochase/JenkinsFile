@@ -40,7 +40,7 @@ pipeline {
                             $class: 'GitSCM',
                             branches: [[name: '*/main']],
                             userRemoteConfigs: [[
-                                Url: 'https://github.com/innochase/rovien.git',
+                                url: 'https://github.com/innochase/rovien.git',
                                 credentialsId: 'github-credentials'
                             ]]
                         ])
