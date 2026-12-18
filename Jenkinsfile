@@ -5,7 +5,7 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/innoconverse',
+            defaultValue: '/var/www/innohire',
             description: 'Development server Compose directory'
         )
 
@@ -22,7 +22,7 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innoconverse.git'
+        APP_GIT_URL = 'https://github.com/innochase/innohire.git'
     }
 
     stages {
@@ -30,14 +30,14 @@ pipeline {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/innoconverse'
+                    customWorkspace '/opt/Platform_Work_Space/innohire'
                 }
             }
 
             stages {
                 stage('SCM Checkout') {
                     steps {
-                        // Do not use deleteDir(); preserve existing .env files.
+                        // Preserve existing .env files.
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${APP_GIT_URL}"
@@ -56,11 +56,11 @@ pipeline {
                         sh '''
                             set -eu
 
-                            echo "===== BUILDING INNOCONVERSE IMAGES ====="
+                            echo "===== BUILDING INNOHIRE IMAGES ====="
 
                             docker compose build
 
-                            echo "===== BUILT APPLICATION IMAGES ====="
+                            echo "===== BUILT IMAGE REFERENCES ====="
                             docker compose config --images
                         '''
                     }
@@ -74,10 +74,8 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                      innoconverse-backend \
-                                      innoconverse-worker \
-                                      innoconverse-frontend \
-                                      innoconverse-voice-agent
+                                      innohire-backend \
+                                      innohire-frontend
                                     do
                                         docker run --rm \
                                           -v /var/run/docker.sock:/var/run/docker.sock \
@@ -113,10 +111,8 @@ pipeline {
                               --password-stdin "$ECR_REGISTRY"
 
                             for IMAGE in \
-                              innoconverse-backend \
-                              innoconverse-worker \
-                              innoconverse-frontend \
-                              innoconverse-voice-agent
+                              innohire-backend \
+                              innohire-frontend
                             do
                                 docker push \
                                   "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
@@ -156,7 +152,7 @@ pipeline {
                     export ECR_REPO="$ECR_REPO"
                     export IMAGE_VERSION="$IMAGE_VERSION"
 
-                    echo "Deploying Innoconverse version: $IMAGE_VERSION"
+                    echo "Deploying Innohire version: $IMAGE_VERSION"
 
                     docker compose config --images
                     docker compose pull
@@ -169,11 +165,11 @@ pipeline {
 
     post {
         success {
-            echo "Innoconverse pipeline successful: ${IMAGE_VERSION}"
+            echo "Innohire pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "Innoconverse pipeline failed. Check the failed stage."
+            echo "Innohire pipeline failed. Check the failed stage."
         }
 
         always {
