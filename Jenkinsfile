@@ -5,8 +5,8 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/Aira',
-            description: 'Aira development server Compose directory'
+            defaultValue: '/var/www/Innohire_Job',
+            description: 'Development server Compose directory'
         )
 
         booleanParam(
@@ -22,7 +22,7 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/aira.git'
+        APP_GIT_URL = 'https://github.com/innochase/innohire_jobs.git'
     }
 
     stages {
@@ -30,7 +30,7 @@ pipeline {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/Aira'
+                    customWorkspace '/opt/Platform_Work_Space/Innohire_Job'
                 }
             }
 
@@ -57,18 +57,18 @@ pipeline {
                         sh '''
                             set -eu
 
-                            echo "Building Aira images..."
-
                             docker compose build
 
-                            echo "===== BUILT IMAGES ====="
-                            docker images "$ECR_REGISTRY/$ECR_REPO" \
-                                --format '{{.Repository}}:{{.Tag}}'
+                            docker tag innohire-jobboard-backend:latest \
+                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-backend-$IMAGE_VERSION"
+
+                            docker tag innohire-jobboard-web:latest \
+                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-web-$IMAGE_VERSION"
                         '''
                     }
                 }
 
-                stage('Trivy Security Scan') {
+                stage('Trivy Security Scan (Optional)') {
                     steps {
                         script {
                             try {
@@ -76,20 +76,18 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                        aira-api \
-                                        aira-langgraph \
-                                        aira-rovien-api \
-                                        aira-rovien-web
+                                      innohire-jobboard-backend \
+                                      innohire-jobboard-web
                                     do
                                         docker run --rm \
-                                            -v /var/run/docker.sock:/var/run/docker.sock \
-                                            -v trivy-cache:/root/.cache/ \
-                                            "$TRIVY_IMAGE" image \
-                                            --severity HIGH,CRITICAL \
-                                            --exit-code 1 \
-                                            --no-progress \
-                                            --format table \
-                                            "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                          -v /var/run/docker.sock:/var/run/docker.sock \
+                                          -v trivy-cache:/root/.cache/ \
+                                          "$TRIVY_IMAGE" image \
+                                          --severity HIGH,CRITICAL \
+                                          --exit-code 1 \
+                                          --no-progress \
+                                          --format table \
+                                          "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
                                     done
                                 '''
                             } catch (Exception e) {
@@ -109,20 +107,16 @@ pipeline {
                             aws sts get-caller-identity
 
                             aws ecr get-login-password \
-                                --region "$AWS_DEFAULT_REGION" |
-                                docker login \
-                                --username AWS \
-                                --password-stdin "$ECR_REGISTRY"
+                              --region "$AWS_DEFAULT_REGION" |
+                              docker login \
+                              --username AWS \
+                              --password-stdin "$ECR_REGISTRY"
 
-                            for IMAGE in \
-                                aira-api \
-                                aira-langgraph \
-                                aira-rovien-api \
-                                aira-rovien-web
-                            do
-                                docker push \
-                                    "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
-                            done
+                            docker push \
+                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-backend-$IMAGE_VERSION"
+
+                            docker push \
+                              "$ECR_REGISTRY/$ECR_REPO:innohire-jobboard-web-$IMAGE_VERSION"
                         '''
                     }
                 }
@@ -147,18 +141,18 @@ pipeline {
                     aws sts get-caller-identity
 
                     aws ecr get-login-password \
-                        --region "$AWS_DEFAULT_REGION" |
-                        docker login \
-                        --username AWS \
-                        --password-stdin "$ECR_REGISTRY"
+                      --region "$AWS_DEFAULT_REGION" |
+                      docker login \
+                      --username AWS \
+                      --password-stdin "$ECR_REGISTRY"
 
                     cd "$DEV_WORKSPACE"
 
-                    export ECR_REGISTRY
-                    export ECR_REPO
-                    export IMAGE_VERSION
+                    export ECR_REGISTRY="$ECR_REGISTRY"
+                    export ECR_REPO="$ECR_REPO"
+                    export IMAGE_VERSION="$IMAGE_VERSION"
 
-                    echo "Deploying Aira version: $IMAGE_VERSION"
+                    echo "Deploying version: $IMAGE_VERSION"
 
                     docker compose config --images
                     docker compose pull
@@ -171,15 +165,15 @@ pipeline {
 
     post {
         success {
-            echo "Aira pipeline successful: ${IMAGE_VERSION}"
+            echo "Innohire Job pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "Aira pipeline failed. Check the failed stage."
+            echo "Innohire Job pipeline failed. Check the failed stage."
         }
 
         always {
-            echo "Aira pipeline execution completed."
+            echo "Pipeline execution completed."
         }
     }
 }
