@@ -1,12 +1,11 @@
-
 pipeline {
     agent none
 
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/Aira',
-            description: 'Aira development server Compose directory'
+            defaultValue: '/var/www/InnoAts',
+            description: 'Development server Compose directory'
         )
 
         booleanParam(
@@ -22,53 +21,93 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        GIT_URL = 'https://github.com/innochase/aira.git'
+        GIT_URL = 'https://github.com/innochase/innoats.git'
     }
 
     stages {
+
+        // ==========================================
+        // BUILD AND PUBLISH FROM BUILD SERVER
+        // ==========================================
+
         stage('Build and Publish') {
+
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/Aira'
+                    customWorkspace '/opt/Platform_Work_Space/InnoAts'
                 }
             }
 
             stages {
+
+                // ----------------------------------
+                // SCM CHECKOUT
+                // ----------------------------------
+
                 stage('SCM Checkout') {
                     steps {
-                        deleteDir()
-
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${GIT_URL}"
 
                         sh '''
                             set -eu
+
                             echo "===== SCM CHECKOUT ====="
+
                             git branch --show-current
                             git log -1 --oneline
+
+                            echo "===== ENV FILE CHECK ====="
+
+                            test -f .env || {
+                                echo "ERROR: .env missing in build workspace"
+                                exit 1
+                            }
+
+                            for key in \
+                                ELASTIC_PASSWORD \
+                                JWT_SECRET_KEY \
+                                ALLOWED_HOSTS \
+                                REDIS_PASSWORD
+                            do
+                                if grep -qE "^${key}=.+" .env; then
+                                    echo "$key: present"
+                                else
+                                    echo "ERROR: $key missing or empty"
+                                    exit 1
+                                fi
+                            done
                         '''
                     }
                 }
+
+                // ----------------------------------
+                // DOCKER BUILD
+                // ----------------------------------
 
                 stage('Docker Build') {
                     steps {
                         sh '''
                             set -eu
 
-                            echo "Building Aira images..."
+                            echo "===== BUILDING INNOATS IMAGES ====="
 
-                            docker compose build
+                            docker compose --env-file .env build
 
-                            echo "===== BUILT IMAGES ====="
-                            docker images "$ECR_REGISTRY/$ECR_REPO" \
-                                --format '{{.Repository}}:{{.Tag}}'
+                            echo "===== BUILD COMPLETED ====="
+
+                            docker compose --env-file .env config --images
                         '''
                     }
                 }
 
-                stage('Trivy Security Scan') {
+                // ----------------------------------
+                // TRIVY SCAN
+                // ----------------------------------
+
+                stage('Trivy Security Scan (Optional)') {
                     steps {
                         script {
                             try {
@@ -76,11 +115,17 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                        aira-aira-api \
-                                        aira-langgraph \
-                                        aira-rovien-api \
-                                        aira-rovien-web
+                                        inno-ats-backend \
+                                        inno-ats-doc-converter \
+                                        inno-ats-celery-worker \
+                                        inno-ats-celery-portal \
+                                        inno-ats-celery-beat \
+                                        inno-ats-frontend
                                     do
+                                        FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+
+                                        echo "===== SCANNING $FULL_IMAGE ====="
+
                                         docker run --rm \
                                             -v /var/run/docker.sock:/var/run/docker.sock \
                                             -v trivy-cache:/root/.cache/ \
@@ -89,7 +134,7 @@ pipeline {
                                             --exit-code 1 \
                                             --no-progress \
                                             --format table \
-                                            "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                            "$FULL_IMAGE"
                                     done
                                 '''
                             } catch (Exception e) {
@@ -101,35 +146,57 @@ pipeline {
                     }
                 }
 
+                // ----------------------------------
+                // PUSH TO ECR
+                // ----------------------------------
+
                 stage('Push Images to ECR') {
                     steps {
                         sh '''
                             set -eu
 
+                            echo "===== AWS IDENTITY ====="
+
                             aws sts get-caller-identity
+
+                            echo "===== ECR LOGIN ====="
 
                             aws ecr get-login-password \
                                 --region "$AWS_DEFAULT_REGION" |
                                 docker login \
-                                --username AWS \
-                                --password-stdin "$ECR_REGISTRY"
+                                    --username AWS \
+                                    --password-stdin "$ECR_REGISTRY"
+
+                            echo "===== PUSHING INNOATS IMAGES ====="
 
                             for IMAGE in \
-                                aira-api \
-                                aira-langgraph \
-                                aira-rovien-api \
-                                aira-rovien-web
+                                inno-ats-backend \
+                                inno-ats-doc-converter \
+                                inno-ats-celery-worker \
+                                inno-ats-celery-portal \
+                                inno-ats-celery-beat \
+                                inno-ats-frontend
                             do
-                                docker push \
-                                    "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+                                FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
+
+                                echo "Pushing $FULL_IMAGE"
+
+                                docker push "$FULL_IMAGE"
                             done
+
+                            echo "===== ALL IMAGES PUSHED ====="
                         '''
                     }
                 }
             }
         }
 
+        // ==========================================
+        // DEPLOY TO DEVELOPMENT SERVER
+        // ==========================================
+
         stage('Deploy to Development') {
+
             when {
                 expression {
                     return params.DEPLOY_TO_DEV
@@ -144,13 +211,19 @@ pipeline {
                 sh '''
                     set -eu
 
+                    echo "===== DEV SERVER AWS IDENTITY ====="
+
                     aws sts get-caller-identity
+
+                    echo "===== ECR LOGIN ====="
 
                     aws ecr get-login-password \
                         --region "$AWS_DEFAULT_REGION" |
                         docker login \
-                        --username AWS \
-                        --password-stdin "$ECR_REGISTRY"
+                            --username AWS \
+                            --password-stdin "$ECR_REGISTRY"
+
+                    echo "===== DEPLOYING INNOATS ====="
 
                     cd "$DEV_WORKSPACE"
 
@@ -158,28 +231,37 @@ pipeline {
                     export ECR_REPO
                     export IMAGE_VERSION
 
-                    echo "Deploying Aira version: $IMAGE_VERSION"
+                    echo "Deploying image version: $IMAGE_VERSION"
 
                     docker compose config --images
+
                     docker compose pull
+
                     docker compose up -d --remove-orphans
+
+                    echo "===== CONTAINER STATUS ====="
+
                     docker compose ps
                 '''
             }
         }
     }
 
+    // ==========================================
+    // PIPELINE RESULT
+    // ==========================================
+
     post {
         success {
-            echo "Aira pipeline successful: ${IMAGE_VERSION}"
+            echo "InnoAts pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "Aira pipeline failed. Check the failed stage."
+            echo "InnoAts pipeline failed. Check the failed stage."
         }
 
         always {
-            echo "Aira pipeline execution completed."
+            echo "InnoAts pipeline execution completed."
         }
     }
 }
