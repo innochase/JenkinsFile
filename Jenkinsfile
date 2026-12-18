@@ -76,7 +76,7 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                        aira-aira-api \
+                                        aira-api \
                                         aira-langgraph \
                                         aira-rovien-api \
                                         aira-rovien-web
