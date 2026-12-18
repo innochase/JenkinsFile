@@ -5,7 +5,7 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/innochatbot',
+            defaultValue: '/var/www/innoconverse',
             description: 'Development server Compose directory'
         )
 
@@ -22,8 +22,7 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innochatbot.git'
-        COMPOSE_DIR = 'innochatbot-website'
+        APP_GIT_URL = 'https://github.com/innochase/innoconverse.git'
     }
 
     stages {
@@ -31,14 +30,14 @@ pipeline {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/innochatbot'
+                    customWorkspace '/opt/Platform_Work_Space/innoconverse'
                 }
             }
 
             stages {
                 stage('SCM Checkout') {
                     steps {
-                        // Do not use deleteDir(): preserve local .env files.
+                        // Do not use deleteDir(); preserve existing .env files.
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${APP_GIT_URL}"
@@ -48,26 +47,22 @@ pipeline {
                             echo "===== SCM CHECKOUT ====="
                             git branch --show-current
                             git log -1 --oneline
-
-                            test -f "$COMPOSE_DIR/docker-compose.yml"
                         '''
                     }
                 }
 
                 stage('Docker Build') {
                     steps {
-                        dir('innochatbot-website') {
-                            sh '''
-                                set -eu
+                        sh '''
+                            set -eu
 
-                                echo "===== BUILDING INNOCHATBOT ====="
+                            echo "===== BUILDING INNOCONVERSE IMAGES ====="
 
-                                docker compose build
+                            docker compose build
 
-                                echo "===== BUILT APPLICATION IMAGES ====="
-                                docker compose config --images
-                            '''
-                        }
+                            echo "===== BUILT APPLICATION IMAGES ====="
+                            docker compose config --images
+                        '''
                     }
                 }
 
@@ -79,8 +74,10 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                      innochatbot-web \
-                                      innochatbot-rag
+                                      innoconverse-backend \
+                                      innoconverse-worker \
+                                      innoconverse-frontend \
+                                      innoconverse-voice-agent
                                     do
                                         docker run --rm \
                                           -v /var/run/docker.sock:/var/run/docker.sock \
@@ -116,8 +113,10 @@ pipeline {
                               --password-stdin "$ECR_REGISTRY"
 
                             for IMAGE in \
-                              innochatbot-web \
-                              innochatbot-rag
+                              innoconverse-backend \
+                              innoconverse-worker \
+                              innoconverse-frontend \
+                              innoconverse-voice-agent
                             do
                                 docker push \
                                   "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
@@ -153,12 +152,11 @@ pipeline {
 
                     cd "$DEV_WORKSPACE"
 
-                    export ECR_REGISTRY
-                    export ECR_REPO
-                    export IMAGE_VERSION
+                    export ECR_REGISTRY="$ECR_REGISTRY"
+                    export ECR_REPO="$ECR_REPO"
+                    export IMAGE_VERSION="$IMAGE_VERSION"
 
-                    echo "===== DEPLOYING INNOCHATBOT ====="
-                    echo "Deploying version: $IMAGE_VERSION"
+                    echo "Deploying Innoconverse version: $IMAGE_VERSION"
 
                     docker compose config --images
                     docker compose pull
@@ -171,11 +169,11 @@ pipeline {
 
     post {
         success {
-            echo "InnoChatbot pipeline successful: ${IMAGE_VERSION}"
+            echo "Innoconverse pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "InnoChatbot pipeline failed. Check the failed stage."
+            echo "Innoconverse pipeline failed. Check the failed stage."
         }
 
         always {
