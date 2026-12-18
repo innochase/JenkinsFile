@@ -1,10 +1,11 @@
+
 pipeline {
     agent none
 
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/ems',
+            defaultValue: '/var/www/innochatbot',
             description: 'Development server Compose directory'
         )
 
@@ -21,78 +22,54 @@ pipeline {
         ECR_REPO = 'prod/innochase-app-us'
         IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/ems.git'
+        APP_GIT_URL = 'https://github.com/innochase/innochatbot.git'
+        COMPOSE_DIR = 'innochatbot-website'
     }
 
     stages {
-
-        // ==========================================
-        // BUILD AND PUBLISH
-        // ==========================================
-
         stage('Build and Publish') {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/ems'
+                    customWorkspace '/opt/Platform_Work_Space/innochatbot'
                 }
             }
 
             stages {
-
-                // ----------------------------------
-                // SCM CHECKOUT
-                // ----------------------------------
-
                 stage('SCM Checkout') {
                     steps {
+                        // Do not use deleteDir(): preserve local .env files.
                         git branch: 'main',
                             credentialsId: 'github-credentials',
                             url: "${APP_GIT_URL}"
 
                         sh '''
                             set -eu
-
-                            echo "===== EMS SCM CHECKOUT ====="
-
+                            echo "===== SCM CHECKOUT ====="
                             git branch --show-current
                             git log -1 --oneline
 
-                            echo "===== ENV FILE CHECK ====="
-
-                            test -f .env || {
-                                echo "ERROR: EMS .env missing"
-                                exit 1
-                            }
-
-                            echo "EMS .env exists"
+                            test -f "$COMPOSE_DIR/docker-compose.yml"
                         '''
                     }
                 }
-
-                // ----------------------------------
-                // DOCKER BUILD
-                // ----------------------------------
 
                 stage('Docker Build') {
                     steps {
-                        sh '''
-                            set -eu
+                        dir('innochatbot-website') {
+                            sh '''
+                                set -eu
 
-                            echo "===== BUILDING EMS IMAGES ====="
+                                echo "===== BUILDING INNOCHATBOT ====="
 
-                            docker compose --env-file .env build
+                                docker compose build
 
-                            echo "===== BUILT IMAGE LIST ====="
-
-                            docker compose --env-file .env config --images
-                        '''
+                                echo "===== BUILT APPLICATION IMAGES ====="
+                                docker compose config --images
+                            '''
+                        }
                     }
                 }
-
-                // ----------------------------------
-                // TRIVY SECURITY SCAN
-                // ----------------------------------
 
                 stage('Trivy Security Scan (Optional)') {
                     steps {
@@ -102,23 +79,18 @@ pipeline {
                                     set -eu
 
                                     for IMAGE in \
-                                        ems-api \
-                                        ems-workers \
-                                        ems-web
+                                      innochatbot-web \
+                                      innochatbot-rag
                                     do
-                                        FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
-
-                                        echo "===== SCANNING $FULL_IMAGE ====="
-
                                         docker run --rm \
-                                            -v /var/run/docker.sock:/var/run/docker.sock \
-                                            -v trivy-cache:/root/.cache/ \
-                                            "$TRIVY_IMAGE" image \
-                                            --severity HIGH,CRITICAL \
-                                            --exit-code 1 \
-                                            --no-progress \
-                                            --format table \
-                                            "$FULL_IMAGE"
+                                          -v /var/run/docker.sock:/var/run/docker.sock \
+                                          -v trivy-cache:/root/.cache/ \
+                                          "$TRIVY_IMAGE" image \
+                                          --severity HIGH,CRITICAL \
+                                          --exit-code 1 \
+                                          --no-progress \
+                                          --format table \
+                                          "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
                                     done
                                 '''
                             } catch (Exception e) {
@@ -130,51 +102,31 @@ pipeline {
                     }
                 }
 
-                // ----------------------------------
-                // PUSH TO ECR
-                // ----------------------------------
-
                 stage('Push Images to ECR') {
                     steps {
                         sh '''
                             set -eu
 
-                            echo "===== AWS IDENTITY ====="
-
                             aws sts get-caller-identity
 
-                            echo "===== ECR LOGIN ====="
-
                             aws ecr get-login-password \
-                                --region "$AWS_DEFAULT_REGION" |
-                                docker login \
-                                    --username AWS \
-                                    --password-stdin "$ECR_REGISTRY"
-
-                            echo "===== PUSHING EMS IMAGES ====="
+                              --region "$AWS_DEFAULT_REGION" |
+                              docker login \
+                              --username AWS \
+                              --password-stdin "$ECR_REGISTRY"
 
                             for IMAGE in \
-                                ems-api \
-                                ems-workers \
-                                ems-web
+                              innochatbot-web \
+                              innochatbot-rag
                             do
-                                FULL_IMAGE="$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
-
-                                echo "Pushing $FULL_IMAGE"
-
-                                docker push "$FULL_IMAGE"
+                                docker push \
+                                  "$ECR_REGISTRY/$ECR_REPO:$IMAGE-$IMAGE_VERSION"
                             done
-
-                            echo "===== ALL EMS IMAGES PUSHED ====="
                         '''
                     }
                 }
             }
         }
-
-        // ==========================================
-        // DEPLOY TO DEVELOPMENT
-        // ==========================================
 
         stage('Deploy to Development') {
             when {
@@ -191,19 +143,13 @@ pipeline {
                 sh '''
                     set -eu
 
-                    echo "===== DEV SERVER AWS IDENTITY ====="
-
                     aws sts get-caller-identity
 
-                    echo "===== ECR LOGIN ====="
-
                     aws ecr get-login-password \
-                        --region "$AWS_DEFAULT_REGION" |
-                        docker login \
-                            --username AWS \
-                            --password-stdin "$ECR_REGISTRY"
-
-                    echo "===== DEPLOYING EMS ====="
+                      --region "$AWS_DEFAULT_REGION" |
+                      docker login \
+                      --username AWS \
+                      --password-stdin "$ECR_REGISTRY"
 
                     cd "$DEV_WORKSPACE"
 
@@ -211,37 +157,29 @@ pipeline {
                     export ECR_REPO
                     export IMAGE_VERSION
 
+                    echo "===== DEPLOYING INNOCHATBOT ====="
                     echo "Deploying version: $IMAGE_VERSION"
 
                     docker compose config --images
-
                     docker compose pull
-
                     docker compose up -d --remove-orphans
-
-                    echo "===== EMS CONTAINER STATUS ====="
-
                     docker compose ps
                 '''
             }
         }
     }
 
-    // ==========================================
-    // PIPELINE RESULT
-    // ==========================================
-
     post {
         success {
-            echo "EMS pipeline successful: ${IMAGE_VERSION}"
+            echo "InnoChatbot pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "EMS pipeline failed. Check the failed stage."
+            echo "InnoChatbot pipeline failed. Check the failed stage."
         }
 
         always {
-            echo "EMS pipeline execution completed."
+            echo "Pipeline execution completed."
         }
     }
 }
