@@ -5,7 +5,7 @@ pipeline {
     parameters {
         string(
             name: 'DEV_WORKSPACE',
-            defaultValue: '/var/www/innotimesheet',
+            defaultValue: '/var/www/vms',
             description: 'Development server Compose directory'
         )
 
@@ -20,21 +20,23 @@ pipeline {
         AWS_DEFAULT_REGION = 'us-east-1'
         ECR_REGISTRY = '464329421624.dkr.ecr.us-east-1.amazonaws.com'
         ECR_REPO = 'prod/innochase-app-us'
-        IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
+        IMAGE_VERSION = "dev.${BUILD_NUMBER}"
         TRIVY_IMAGE = 'aquasec/trivy:0.76.1'
-        APP_GIT_URL = 'https://github.com/innochase/innotimesheet.git'
+        APP_GIT_URL = 'https://github.com/innochase/vms.git'
     }
 
     stages {
+
         stage('Build and Publish') {
             agent {
                 node {
                     label 'built-in'
-                    customWorkspace '/opt/Platform_Work_Space/innotimesheet'
+                    customWorkspace '/opt/Platform_Work_Space/vms'
                 }
             }
 
             stages {
+
                 stage('SCM Checkout') {
                     steps {
                         git branch: 'main',
@@ -48,33 +50,43 @@ pipeline {
                             git branch --show-current
                             git log -1 --oneline
 
-                            echo "===== COMPOSE VALIDATION ====="
-                            docker compose config --quiet
-
-                            echo "===== COMPOSE IMAGES ====="
-                            docker compose config --images
+                            test -f docker-compose.yml
                         '''
                     }
                 }
 
-                stage('Docker Build') {
+                stage('Validate and Build Images') {
                     steps {
                         sh '''
                             set -eu
 
-                            echo "===== BUILDING INNOTIMESHEET ====="
+                            export ECR_REGISTRY
+                            export ECR_REPO
+                            export IMAGE_VERSION
 
-                            docker compose build api worker web
+                            echo "===== COMPOSE IMAGE REFERENCES ====="
 
-                            echo "===== VERIFYING BUILT ECR IMAGES ====="
+                            docker compose config --images
 
-                            for IMAGE in api worker web
-                            do
-                                docker image inspect \
-                                  "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
-                            done
+                            echo "===== BUILD API ====="
+                            docker compose build api
 
-                            echo "===== BUILD COMPLETE ====="
+                            echo "===== BUILD WORKER ====="
+                            docker compose build worker
+
+                            echo "===== BUILD WEB ====="
+                            docker compose build web
+
+                            echo "===== VERIFY BUILT IMAGES ====="
+
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-api-$IMAGE_VERSION"
+
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-worker-$IMAGE_VERSION"
+
+                            docker image inspect \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-web-$IMAGE_VERSION"
                         '''
                     }
                 }
@@ -82,29 +94,29 @@ pipeline {
                 stage('Trivy Security Scan (Optional)') {
                     steps {
                         script {
-                            try {
-                                sh '''
-                                    set -eu
+                            def images = [
+                                "${env.ECR_REGISTRY}/${env.ECR_REPO}:vms-api-${env.IMAGE_VERSION}",
+                                "${env.ECR_REGISTRY}/${env.ECR_REPO}:vms-worker-${env.IMAGE_VERSION}",
+                                "${env.ECR_REGISTRY}/${env.ECR_REPO}:vms-web-${env.IMAGE_VERSION}"
+                            ]
 
-                                    for IMAGE in api worker web
-                                    do
-                                        echo "===== SCANNING INNOTIMESHEET $IMAGE ====="
-
+                            for (img in images) {
+                                try {
+                                    sh """
                                         docker run --rm \
                                           -v /var/run/docker.sock:/var/run/docker.sock \
                                           -v trivy-cache:/root/.cache/ \
-                                          "$TRIVY_IMAGE" image \
+                                          "${env.TRIVY_IMAGE}" image \
                                           --severity HIGH,CRITICAL \
                                           --exit-code 1 \
                                           --no-progress \
                                           --format table \
-                                          "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
-                                    done
-                                '''
-                            } catch (Exception e) {
-                                echo "WARNING: Trivy scan failed or vulnerabilities detected."
-                                echo "Continuing because Trivy is optional."
-                                echo "Details: ${e.getMessage()}"
+                                          "${img}"
+                                    """
+                                } catch (Exception e) {
+                                    echo "WARNING: Trivy scan failed or vulnerabilities detected for ${img}."
+                                    echo "Continuing because Trivy is optional."
+                                }
                             }
                         }
                     }
@@ -123,18 +135,25 @@ pipeline {
                             aws ecr get-login-password \
                               --region "$AWS_DEFAULT_REGION" |
                               docker login \
-                              --username AWS \
-                              --password-stdin "$ECR_REGISTRY"
+                                --username AWS \
+                                --password-stdin "$ECR_REGISTRY"
 
-                            for IMAGE in api worker web
-                            do
-                                echo "===== PUSHING INNOTIMESHEET $IMAGE ====="
+                            echo "===== PUSH API ====="
 
-                                docker push \
-                                  "$ECR_REGISTRY/$ECR_REPO:innotimesheet-$IMAGE-$IMAGE_VERSION"
-                            done
+                            docker push \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-api-$IMAGE_VERSION"
 
-                            echo "===== ECR PUSH COMPLETE ====="
+                            echo "===== PUSH WORKER ====="
+
+                            docker push \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-worker-$IMAGE_VERSION"
+
+                            echo "===== PUSH WEB ====="
+
+                            docker push \
+                              "$ECR_REGISTRY/$ECR_REPO:vms-web-$IMAGE_VERSION"
+
+                            echo "===== ALL VMS IMAGES PUSHED ====="
                         '''
                     }
                 }
@@ -164,33 +183,42 @@ pipeline {
                     aws ecr get-login-password \
                       --region "$AWS_DEFAULT_REGION" |
                       docker login \
-                      --username AWS \
-                      --password-stdin "$ECR_REGISTRY"
+                        --username AWS \
+                        --password-stdin "$ECR_REGISTRY"
 
                     cd "$DEV_WORKSPACE"
 
-                    
+                    test -f docker-compose.yml
+                    test -f .env
 
-                    export ECR_REGISTRY="$ECR_REGISTRY"
-                    export ECR_REPO="$ECR_REPO"
-                    export IMAGE_VERSION="$IMAGE_VERSION"
+                    export ECR_REGISTRY
+                    export ECR_REPO
+                    export IMAGE_VERSION
 
-                    echo "===== VALIDATING COMPOSE ====="
+                    echo "===== DEPLOY VERSION ====="
+                    echo "$IMAGE_VERSION"
 
-                    docker compose config --quiet
-                    docker compose config --images
+                    echo "===== VALIDATE COMPOSE ====="
 
-                    echo "===== PULLING INNOTIMESHEET IMAGES ====="
+                    docker compose --env-file .env config --quiet
 
-                    docker compose pull
+                    echo "===== RESOLVED IMAGES ====="
 
-                    echo "===== STARTING INNOTIMESHEET SERVICES ====="
+                    docker compose --env-file .env config --images
 
-                    docker compose up -d --remove-orphans
+                    echo "===== PULL APPLICATION IMAGES ====="
 
-                    echo "===== DEPLOYMENT STATUS ====="
+                    docker compose --env-file .env pull api worker web
 
-                    docker compose ps
+                    echo "===== DEPLOY APPLICATION ====="
+
+                    docker compose --env-file .env up -d --remove-orphans
+
+                    echo "===== CONTAINER STATUS ====="
+
+                    docker compose --env-file .env ps
+
+                    echo "===== VMS DEPLOYMENT COMPLETED ====="
                 '''
             }
         }
@@ -198,15 +226,15 @@ pipeline {
 
     post {
         success {
-            echo "InnoTimesheet pipeline successful: ${IMAGE_VERSION}"
+            echo "VMS pipeline successful: ${IMAGE_VERSION}"
         }
 
         failure {
-            echo "InnoTimesheet pipeline failed. Check the failed stage."
+            echo "VMS pipeline failed. Check the failed stage."
         }
 
         always {
-            echo "Pipeline execution completed."
+            echo "VMS pipeline execution completed."
         }
     }
 }
