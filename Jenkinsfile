@@ -2,204 +2,294 @@
 pipeline {
     agent none
 
-    options {
-        timestamps()
-        disableConcurrentBuilds()
+    parameters {
+        string(
+            name: 'DEV_WORKSPACE',
+            defaultValue: '/var/www/rovien',
+            description: 'Rovien deployment directory on the dev server'
+        )
+
+        booleanParam(
+            name: 'DEPLOY_TO_DEV',
+            defaultValue: true,
+            description: 'Deploy images to the dev server'
+        )
     }
 
     environment {
         AWS_DEFAULT_REGION = 'us-east-1'
         ECR_REGISTRY = '464329421624.dkr.ecr.us-east-1.amazonaws.com'
         ECR_REPO = 'prod/innochase-app-us'
-
-        BUILD_WORKSPACE = '/opt/Platform_Work_Space/Innocdp'
     }
 
     stages {
 
-        stage('Checkout') {
-            agent { label 'built-in' }
+        stage('Build and Push Rovien Images') {
+            agent {
+                node {
+                    label 'built-in'
+                    customWorkspace '/opt/Platform_Work_Space/rovien'
+                }
+            }
 
-            steps {
-                dir("${BUILD_WORKSPACE}") {
-                    git branch: 'main',
-                        credentialsId: 'github-credentials',
-                        APP_GIT_URL: 'https://github.com/innochase/innocdp.git'
+            stages {
 
-                    sh '''
-                        set -eu
+                stage('Checkout') {
+                    steps {
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: '*/main']],
+                            userRemoteConfigs: [[
+                                APP_GIT_URL: 'https://github.com/innochase/rovien.git',
+                                credentialsId: 'github-credentials'
+                            ]]
+                        ])
 
-                        echo "===== SOURCE CHECK ====="
-                        git rev-parse --short HEAD
+                        sh '''
+                            set -eu
 
-                        echo "===== ENV FILE CHECK ====="
-                        test -s .env || {
-                            echo "ERROR: Build-server .env is missing"
-                            exit 1
+                            echo "===== SOURCE CHECK ====="
+
+                            git branch --show-current
+                            git log -1 --oneline
+
+                            test -f backend/Dockerfile
+                            test -f frontend/Dockerfile
+                            test -f deploy/docker-compose.yml
+                        '''
+                    }
+                }
+
+                stage('Validate Frontend Runtime Configuration') {
+                    steps {
+                        sh '''
+                            set -eu
+
+                            echo "===== CHECK RUNTIME CONFIG IMPLEMENTATION ====="
+
+                            test -f frontend/src/app/runtime-config.json/route.ts
+                            test -f frontend/src/utils/runtimeConfig.ts
+
+                            echo "Frontend runtime configuration files found."
+                        '''
+                    }
+                }
+
+                stage('Build Backend and Frontend') {
+                    steps {
+                        script {
+                            env.IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
+
+                            env.BACKEND_IMAGE =
+                                "${env.ECR_REGISTRY}/${env.ECR_REPO}:rovien-backend-${env.IMAGE_VERSION}"
+
+                            env.FRONTEND_IMAGE =
+                                "${env.ECR_REGISTRY}/${env.ECR_REPO}:rovien-frontend-${env.IMAGE_VERSION}"
                         }
 
-                        chmod 600 .env
+                        sh '''
+                            set -eu
 
-                        echo "===== COMPOSE VALIDATION ====="
-                        export IMAGE_VERSION="dev.${BUILD_NUMBER}"
+                            echo "===== BUILD BACKEND ====="
 
-                        docker compose --env-file .env config --quiet
-                        docker compose --env-file .env config --images
-                    '''
+                            docker build --provenance=false \
+                              -t "$BACKEND_IMAGE" \
+                              ./backend
+
+                            echo "===== BUILD ENVIRONMENT-NEUTRAL FRONTEND ====="
+
+                            docker build --provenance=false \
+                              -t "$FRONTEND_IMAGE" \
+                              ./frontend
+
+                            echo "===== VERIFY BUILT IMAGES ====="
+
+                            docker image inspect "$BACKEND_IMAGE" \
+                              --format '{{.RepoTags}}'
+
+                            docker image inspect "$FRONTEND_IMAGE" \
+                              --format '{{.RepoTags}}'
+                        '''
+                    }
                 }
-            }
-        }
 
-        stage('Build Images') {
-            agent { label 'built-in' }
+                stage('Trivy Security Scan') {
+                    steps {
+                        script {
+                            def images = [
+                                env.BACKEND_IMAGE,
+                                env.FRONTEND_IMAGE
+                            ]
 
-            steps {
-                dir("${BUILD_WORKSPACE}") {
-                    sh '''
-                        set -eu
+                            for (img in images) {
+                                echo "Scanning ${img}"
 
-                        export IMAGE_VERSION="dev.${BUILD_NUMBER}"
+                                int scanStatus = sh(
+                                    returnStatus: true,
+                                    script: """
+                                        docker run --rm \
+                                          -v /var/run/docker.sock:/var/run/docker.sock \
+                                          aquasec/trivy:0.76.1 \
+                                          image \
+                                          --severity HIGH,CRITICAL \
+                                          --exit-code 1 \
+                                          ${img}
+                                    """
+                                )
 
-                        echo "===== IMAGE VERSION ====="
-                        echo "$IMAGE_VERSION"
-
-                        for service in api worker beat web; do
-                            echo "===== BUILDING $service ====="
-                            docker compose --env-file .env build "$service"
-                        done
-
-                        echo "===== VERIFY BUILT IMAGES ====="
-
-                        for service in api worker beat web; do
-                            image="${ECR_REGISTRY}/${ECR_REPO}:innocdp-${service}-${IMAGE_VERSION}"
-
-                            docker image inspect "$image" >/dev/null || {
-                                echo "ERROR: Image not found: $image"
-                                exit 1
+                                if (scanStatus != 0) {
+                                    echo "WARNING: Trivy reported findings or scan errors for ${img}. Continuing deployment."
+                                }
                             }
-
-                            echo "Verified: $image"
-                        done
-                    '''
+                        }
+                    }
                 }
-            }
-        }
 
-        stage('Trivy Security Scan') {
-            agent { label 'built-in' }
+                stage('Push Images to ECR') {
+                    steps {
+                        sh '''
+                            set -eu
 
-            steps {
-                dir("${BUILD_WORKSPACE}") {
-                    sh '''
-                        set -eu
+                            echo "===== ECR LOGIN ====="
 
-                        export IMAGE_VERSION="dev.${BUILD_NUMBER}"
-
-                        for service in api worker beat web; do
-                            image="${ECR_REGISTRY}/${ECR_REPO}:innocdp-${service}-${IMAGE_VERSION}"
-
-                            echo "===== TRIVY SCAN: $service ====="
-
-                            docker run --rm \
-                                -v /var/run/docker.sock:/var/run/docker.sock \
-                                aquasec/trivy:0.76.1 \
-                                image \
-                                --exit-code 0 \
-                                --severity HIGH,CRITICAL \
-                                "$image"
-                        done
-
-                        echo "===== SECURITY SCANS COMPLETED ====="
-                    '''
-                }
-            }
-        }
-
-        stage('Push Images to ECR') {
-            agent { label 'built-in' }
-
-            steps {
-                dir("${BUILD_WORKSPACE}") {
-                    sh '''
-                        set -eu
-
-                        export IMAGE_VERSION="dev.${BUILD_NUMBER}"
-
-                        echo "===== ECR LOGIN ====="
-
-                        aws ecr get-login-password \
-                            --region "$AWS_DEFAULT_REGION" |
-                            docker login \
+                            aws ecr get-login-password \
+                              --region "$AWS_DEFAULT_REGION" |
+                              docker login \
                                 --username AWS \
                                 --password-stdin "$ECR_REGISTRY"
 
-                        for service in api worker beat web; do
-                            image="${ECR_REGISTRY}/${ECR_REPO}:innocdp-${service}-${IMAGE_VERSION}"
+                            echo "===== PUSH BACKEND ====="
 
-                            echo "===== PUSHING $service ====="
-                            docker push "$image"
-                        done
+                            docker push "$BACKEND_IMAGE"
 
-                        echo "===== ECR PUSH COMPLETED ====="
-                    '''
+                            echo "===== PUSH FRONTEND ====="
+
+                            docker push "$FRONTEND_IMAGE"
+
+                            echo "===== PUSH COMPLETE ====="
+                        '''
+                    }
                 }
             }
         }
 
-        stage('Deploy to Marketing') {
-            agent { label 'marketing' }
+        stage('Deploy to Development') {
+            when {
+                expression {
+                    return params.DEPLOY_TO_DEV
+                }
+            }
+
+            agent {
+                node {
+                    label 'dev'
+                }
+            }
 
             steps {
+                script {
+                    env.IMAGE_VERSION = "dev.${env.BUILD_NUMBER}"
+
+                    env.BACKEND_IMAGE =
+                        "${env.ECR_REGISTRY}/${env.ECR_REPO}:rovien-backend-${env.IMAGE_VERSION}"
+
+                    env.FRONTEND_IMAGE =
+                        "${env.ECR_REGISTRY}/${env.ECR_REPO}:rovien-frontend-${env.IMAGE_VERSION}"
+                }
+
                 sh '''
                     set -eu
 
-                    export IMAGE_VERSION="dev.${BUILD_NUMBER}"
+                    cd "$DEV_WORKSPACE"
 
-                    echo "===== MARKETING NODE ====="
-                    hostname
+                    COMPOSE_FILE="$DEV_WORKSPACE/deploy/docker-compose.yml"
+                    ENV_FILE="$DEV_WORKSPACE/deploy/rovien.env"
 
-                    echo "===== APPLICATION DIRECTORY ====="
-                    cd /var/www/cdp
-                    pwd
+                    echo "===== VALIDATE DEV DEPLOYMENT FILES ====="
 
-                    test -s .env || {
-                        echo "ERROR: Marketing .env is missing"
-                        exit 1
-                    }
+                    test -f "$COMPOSE_FILE"
+                    test -f "$ENV_FILE"
 
-                    test -f docker-compose.yml || {
-                        echo "ERROR: docker-compose.yml is missing"
-                        exit 1
-                    }
+                    docker compose version
+
+                    echo "===== ECR LOGIN ON DEV SERVER ====="
+
+                    aws ecr get-login-password \
+                      --region "$AWS_DEFAULT_REGION" |
+                      docker login \
+                        --username AWS \
+                        --password-stdin "$ECR_REGISTRY"
+
+                    echo "===== UPDATE IMAGE REFERENCES ONLY ====="
+
+                    python3 - "$ENV_FILE" "$BACKEND_IMAGE" "$FRONTEND_IMAGE" <<'PY'
+import sys
+from pathlib import Path
+
+env_file = Path(sys.argv[1])
+
+updates = {
+    "BACKEND_IMAGE": sys.argv[2],
+    "FRONTEND_IMAGE": sys.argv[3],
+}
+
+lines = env_file.read_text().splitlines()
+found = set()
+result = []
+
+for line in lines:
+    stripped = line.strip()
+
+    if not stripped or stripped.startswith("#") or "=" not in line:
+        result.append(line)
+        continue
+
+    key = line.split("=", 1)[0].strip()
+
+    if key in updates:
+        if key not in found:
+            result.append(f"{key}={updates[key]}")
+            found.add(key)
+    else:
+        result.append(line)
+
+for key, value in updates.items():
+    if key not in found:
+        result.append(f"{key}={value}")
+
+env_file.write_text("\\n".join(result) + "\\n")
+PY
 
                     echo "===== VALIDATE COMPOSE CONFIGURATION ====="
 
-                    docker compose --env-file .env config --quiet
-                    docker compose --env-file .env config --images
+                    docker compose \
+                      -f "$COMPOSE_FILE" \
+                      --env-file "$ENV_FILE" \
+                      config --quiet
 
-                    echo "===== ECR LOGIN ====="
+                    echo "===== PULL NEW IMAGES ====="
 
-                    aws ecr get-login-password \
-                        --region "$AWS_DEFAULT_REGION" |
-                        docker login \
-                            --username AWS \
-                            --password-stdin "$ECR_REGISTRY"
+                    docker compose \
+                      -f "$COMPOSE_FILE" \
+                      --env-file "$ENV_FILE" \
+                      pull backend frontend
 
-                    echo "===== PULL APPLICATION IMAGES ====="
+                    echo "===== DEPLOY ROVIEN ====="
 
-                    docker compose --env-file .env pull \
-                        api worker beat web
-
-                    echo "===== START APPLICATION ====="
-
-                    docker compose --env-file .env up -d \
-                        api worker beat web
+                    docker compose \
+                      -f "$COMPOSE_FILE" \
+                      --env-file "$ENV_FILE" \
+                      up -d
 
                     echo "===== CONTAINER STATUS ====="
 
-                    docker compose --env-file .env ps
+                    docker compose \
+                      -f "$COMPOSE_FILE" \
+                      --env-file "$ENV_FILE" \
+                      ps
 
-                    echo "===== DEPLOYMENT COMPLETED ====="
+                    
+                    echo "===== ROVIEN DEPLOYMENT SUCCESSFUL ====="
                 '''
             }
         }
@@ -207,15 +297,15 @@ pipeline {
 
     post {
         success {
-            echo 'Innocdp build, scan, ECR push and Marketing deployment completed successfully.'
+            echo 'Rovien pipeline completed successfully.'
         }
 
         failure {
-            echo 'Innocdp pipeline failed. Check the failed stage logs.'
+            echo 'Rovien pipeline failed. Check the failed stage and deployment logs.'
         }
 
         always {
-            echo 'Innocdp pipeline execution finished.'
+            echo 'Rovien CI/CD pipeline finished.'
         }
     }
 }
